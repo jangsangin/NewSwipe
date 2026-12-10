@@ -1,9 +1,9 @@
 diff --git a/app/src/internet/java/com/alternative_studios/newswipe/online/GoogleTranslator.java b/app/src/internet/java/com/alternative_studios/newswipe/online/GoogleTranslator.java
 new file mode 100644
-index 0000000..1113529
+index 0000000..b995cad
 --- /dev/null
 +++ b/app/src/internet/java/com/alternative_studios/newswipe/online/GoogleTranslator.java
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,121 @@
 +package com.alternative_studios.newswipe.online;
 +
 +import com.alternative_studios.newswipe.L;
@@ -11,7 +11,6 @@ index 0000000..1113529
 +
 +import org.json.JSONArray;
 +import org.json.JSONException;
-+import org.json.JSONObject;
 +
 +import java.io.IOException;
 +import java.io.UnsupportedEncodingException;
@@ -22,68 +21,66 @@ index 0000000..1113529
 +import java.util.Locale;
 +
 +/**
-+ * Google Cloud Translation API (Basic, v2). 사용자가 만든 API 키로 보낸다 (키는 주소가 아니라 헤더에 넣는다).
-+ * 보내는 것은 번역할 글, 언어, 키뿐이다. 주소 길이 제한 때문에 긴 글은 나눠서 차례로 보낸다.
++ * Google 번역 (키 없이 쓰는 비공식 주소). Google Cloud Translation API가 아니라 Google 번역 웹·앱이 쓰는 주소
++ * (translate.googleapis.com/translate_a/single, client=gtx)로 보내므로 API 키가 필요 없다.
++ * Google이 공식으로 약속한 주소가 아니라서 언제든 막히거나 바뀌거나 요청 횟수를 제한할 수 있다.
++ * 보내는 것은 번역할 글과 언어뿐이다. 주소 길이 제한 때문에 긴 글은 나눠서 차례로 보낸다.
 + */
 +final class GoogleTranslator implements Translator {
-+    private static final String ENDPOINT = "https://translation.googleapis.com/language/translate/v2";
++    private static final String ENDPOINT = "https://translate.googleapis.com/translate_a/single";
 +    /** 한 번에 보내는 글의 주소 인코딩 뒤 길이 상한 (한국어는 글자당 9글자). */
 +    private static final int MAX_ENCODED = 1800;
 +
-+    private final String key;
-+
-+    GoogleTranslator(String key) {
-+        this.key = key;
-+    }
-+
 +    @Override
 +    public Result translate(String text, String sourceLang, String targetLang) throws Failure {
-+        String from = sourceLang == null || sourceLang.isEmpty() ? "" : "&source=" + code(sourceLang);
++        String from = sourceLang == null || sourceLang.isEmpty() ? "auto" : code(sourceLang);
 +        StringBuilder out = new StringBuilder();
 +        String detected = "";
 +        for (String chunk : split(text)) {
-+            String body = call(ENDPOINT + "?format=text&target=" + code(targetLang) + from + "&q=" + encode(chunk));
++            String body = call(ENDPOINT + "?client=gtx&dt=t&sl=" + from + "&tl=" + code(targetLang) + "&q=" + encode(chunk));
 +            try {
-+                JSONObject t = new JSONObject(body).getJSONObject("data").getJSONArray("translations").getJSONObject(0);
-+                out.append(t.getString("translatedText"));
-+                // 번역하면 앞뒤 공백이 빠질 수 있어, 나눠 보낸 조각 사이의 공백은 되살린다.
-+                if (chunk.endsWith("\n")) out.append('\n');
-+                else if (chunk.endsWith(" ")) out.append(' ');
-+                if (detected.isEmpty()) detected = t.optString("detectedSourceLanguage", "");
++                JSONArray root = new JSONArray(body);
++                JSONArray parts = root.getJSONArray(0);
++                for (int i = 0; i < parts.length(); i++) {
++                    JSONArray part = parts.optJSONArray(i);
++                    if (part != null && !part.isNull(0)) out.append(part.getString(0));
++                }
++                if (detected.isEmpty()) detected = root.optString(2, "");
 +            } catch (JSONException e) {
 +                throw new Failure(Failure.OTHER,
-+                        L.t("Google 번역 응답을 읽지 못했습니다", "Couldn't read Google Translate's response"), e);
++                        L.t("Google 번역 응답을 읽지 못했습니다. 주소가 바뀌었거나 막혔을 수 있습니다",
++                                "Couldn't read Google Translate's response. The address may have changed or been blocked"), e);
 +            }
 +        }
-+        return new Result(out.toString().strip(), detected);
++        return new Result(out.toString(), "null".equals(detected) ? "" : detected);
 +    }
 +
-+    /** 짧은 글을 번역해 키를 확인한다 (사용량을 알려 주는 값은 없다). */
++    /** 키가 없으므로 확인할 것이 없다. */
 +    @Override
 +    public Usage check() throws Failure {
 +        translate("Hi", "EN-US", "KO");
 +        return null;
 +    }
 +
-+    private String call(String url) throws Failure {
++    private static String call(String url) throws Failure {
 +        TranslateHttp.Response r;
 +        try {
-+            r = TranslateHttp.call(url, Collections.singletonMap("X-goog-api-key", key), null);
++            r = TranslateHttp.call(url, Collections.<String, String>emptyMap(), null);
 +        } catch (IOException | RuntimeException e) {
 +            throw new Failure(Failure.NETWORK,
 +                    L.t("Google 번역에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요", "Couldn't connect to Google Translate. Check your internet connection"), e);
 +        }
 +        if (r.code == 200) return r.body;
-+        if (r.code == 429) {
-+            throw new Failure(Failure.RATE,
-+                    L.t("요청이 너무 많습니다. 잠시 뒤 다시 해 보세요", "Too many requests. Try again in a while"));
-+        }
-+        if (r.code == 400 || r.code == 401 || r.code == 403) {
-+            throw new Failure(Failure.OTHER,
-+                    L.t("Google API 키, Cloud Translation API 사용 설정, 결제 계정, 할당량을 확인해 주세요 (" + r.code + ")",
-+                            "Check your Google API key, that Cloud Translation API is enabled, billing and quota (" + r.code + ")"));
++        if (r.code == 429 || r.code == 403) {
++            return rateLimited();
 +        }
 +        throw new Failure(Failure.OTHER, L.t("Google 번역 오류 (" + r.code + ")", "Google Translate error (" + r.code + ")"));
++    }
++
++    private static String rateLimited() throws Failure {
++        throw new Failure(Failure.RATE,
++                L.t("Google 번역이 요청을 막았습니다. 잠시 뒤 다시 해 보세요 (비공식 주소라 자주 쓰면 막힐 수 있습니다)",
++                        "Google Translate blocked the request. Try again in a while (this unofficial address can block frequent use)"));
 +    }
 +
 +    /** 앱의 언어 코드(DeepL 꼴)를 Google 번역의 코드로. */
@@ -129,22 +126,19 @@ index 0000000..1113529
 +    }
 +}
 diff --git a/app/src/internet/java/com/alternative_studios/newswipe/online/NetOnline.java b/app/src/internet/java/com/alternative_studios/newswipe/online/NetOnline.java
-index d659267..cb43fd7 100644
+index d659267..bc02712 100644
 --- a/app/src/internet/java/com/alternative_studios/newswipe/online/NetOnline.java
 +++ b/app/src/internet/java/com/alternative_studios/newswipe/online/NetOnline.java
-@@ -45,6 +45,10 @@ public abstract class NetOnline implements Online {
+@@ -45,6 +45,7 @@ public abstract class NetOnline implements Online {
  
      /** 엔진과 키로 (이 프로세스에서 HTTPS를 쓰는) 번역 엔진을 만든다. 키(나 지역)가 비었거나 형식이 맞지 않으면 null. 인터넷 프로세스에서 쓴다. */
      static Translator translatorFor(String engine, String apiKey, String region) {
-+        if (TranslateEngines.GOOGLE.equals(engine)) {
-+            String key = apiKey == null ? "" : apiKey.trim();
-+            return key.isEmpty() ? null : new GoogleTranslator(key);
-+        }
++        if (TranslateEngines.GOOGLE.equals(engine)) return new GoogleTranslator();   // 키 없는 엔진
          if (TranslateEngines.DEEPL.equals(engine)) {
              String key = DeepLRequests.clean(apiKey);
              return DeepLRequests.isValidKey(key) ? new DeepL(key) : null;
 diff --git a/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java b/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
-index 57719d5..778ea7a 100644
+index 57719d5..6b5d359 100644
 --- a/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
 +++ b/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
 @@ -4083,6 +4083,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
@@ -185,7 +179,7 @@ index 57719d5..778ea7a 100644
          translateSession.cancel();
          translateLatest = 0;
          setTranslating(false);
-+        // Google 번역은 치다가 잠깐 멈추면 미리 번역해 둔다 (보낸 글자는 과금된다) (엔터를 누르면 기억해 둔 결과가 바로 들어간다).
++        // 키 없는 Google 번역은 한도가 없으니, 치다가 잠깐 멈추면 미리 번역해 둔다 (엔터를 누르면 기억해 둔 결과가 바로 들어간다).
 +        main.removeCallbacks(translatePrefetch);
 +        if (TranslateEngines.GOOGLE.equals(translateEngine) && translator != null && !src.strip().isEmpty()) {
 +            main.postDelayed(translatePrefetch, TRANSLATE_PREFETCH_MS);
@@ -266,7 +260,7 @@ index 57719d5..778ea7a 100644
 +    }
 +
 +    /** 치다가 이만큼 쉬면 미리 번역한다. */
-+    private static final long TRANSLATE_PREFETCH_MS = 400;
++    private static final long TRANSLATE_PREFETCH_MS = 120;
 +    /** 지금 번역해 달라고 맡긴 가장 새 글 (원문+언어). 줄 서 있던 지난 글의 요청은 이것과 달라 보내지 않는다. */
 +    private volatile String translateWant = "";
 +    /** 원문 아래에 보이는 실시간 번역 미리보기 (없으면 null). 엔터를 누르면 이 번역이 입력란에 들어간다. */
@@ -353,25 +347,24 @@ index 57719d5..778ea7a 100644
          translateNote.setVisibility(note ? View.VISIBLE : View.GONE);
          translateNote.setClickable(noKey);
 diff --git a/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java b/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java
-index cc8e18b..54136b5 100644
+index cc8e18b..ccf28b0 100644
 --- a/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java
 +++ b/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java
-@@ -5338,7 +5338,13 @@ public final class SettingsActivity extends Activity {
+@@ -5334,11 +5334,13 @@ public final class SettingsActivity extends Activity {
+                         })).view);
+         // 요금제(무료로 쓸 수 있는 양)와, 보낸 글을 저장하거나 학습에 쓰는지.
+         t.addView(note(TranslateEngines.freeNote(engine) + " " + privacyNote(engine)));
++        if (TranslateEngines.needsKey(engine)) {
+         View keyButton = button(keyButtonLabel(engine), v -> { });
          TextView keyText = (TextView) ((ViewGroup) keyButton).getChildAt(0);
          keyButton.setOnClickListener(v -> askTranslateKey(online, engine, () -> keyText.setText(keyButtonLabel(engine))));
          t.addView(keyButton);
--        t.addView(button(signupLabel(engine), v -> openUrl(TranslateEngines.signupUrl(engine))));
-+        boolean google = TranslateEngines.GOOGLE.equals(engine);
-+        t.addView(button(google ? L.t("Google API 키 만들기", "Create a Google API key") : signupLabel(engine),
-+                v -> openUrl(google ? "https://console.cloud.google.com/apis/credentials" : TranslateEngines.signupUrl(engine))));
-+        if (google) {
-+            t.addView(button(L.t("사용량 확인", "Check usage"),
-+                    v -> openUrl("https://console.cloud.google.com/apis/api/translate.googleapis.com/quotas")));
+         t.addView(button(signupLabel(engine), v -> openUrl(TranslateEngines.signupUrl(engine))));
 +        }
          // DeepL은 남은 양을 알려 준다 (Microsoft는 사용량 API가 없고, 키는 저장할 때 바로 확인한다).
          if (TranslateEngines.DEEPL.equals(engine)) {
              t.addView(button(L.t("사용량 확인", "Check usage"), v -> checkTranslateUsage(online, engine)));
-@@ -5365,6 +5371,10 @@ public final class SettingsActivity extends Activity {
+@@ -5365,6 +5367,10 @@ public final class SettingsActivity extends Activity {
  
      /** 엔진이 보낸 글을 어떻게 다루는지 (개인정보 처리방침과 같은 내용). */
      private static String privacyNote(String engine) {
@@ -382,70 +375,15 @@ index cc8e18b..54136b5 100644
          if (TranslateEngines.DEEPL.equals(engine)) {
              return L.t("DeepL 무료 요금제로 보낸 글은 DeepL이 서비스 개선에 쓸 수 있으니 민감한 내용은 번역하지 마세요.",
                      "DeepL may use text sent with its free plan to improve its service, so don't translate sensitive content.");
-@@ -5423,13 +5433,19 @@ public final class SettingsActivity extends Activity {
-     /** 고른 엔진의 키(Microsoft는 지역도)를 넣는 창. 저장하면 키가 맞는지 바로 확인한다. */
-     private void askTranslateKey(Online online, String engine, Runnable changed) {
-         boolean ms = TranslateEngines.usesRegion(engine);
-+        boolean google = TranslateEngines.GOOGLE.equals(engine);
-         Context dc = AppTheme.dialogContext(this);
-         int pad = Ui.dp(this, 20);
-         LinearLayout box = new LinearLayout(dc);
-         box.setOrientation(LinearLayout.VERTICAL);
-         box.setPadding(pad, Ui.dp(this, 4), pad, 0);
-         TextView info = new TextView(dc);
--        info.setText(ms
-+        info.setText(google
-+                ? L.t("Google Cloud 콘솔에서 Cloud Translation API를 사용 설정하고, '사용자 인증 정보'에서 만든 API 키를 붙여 넣으세요. "
-+                        + "키는 이 기기에만 저장되며 설정 내보내기 파일에는 담기지 않습니다.",
-+                "Enable the Cloud Translation API in the Google Cloud console and paste an API key created under 'Credentials'. "
-+                        + "The key is stored only on this device and isn't included in exported settings files.")
-+                : ms
-                 ? L.t("Azure 포털의 Translator 리소스에서 '키 및 엔드포인트'를 열고 키 1(또는 2)과 '위치/지역'을 복사해 넣으세요. "
-                         + "지역은 리소스를 '전역(Global)'으로 만들었으면 비워 둡니다. 키는 이 기기에만 저장되며 설정 내보내기 파일에는 담기지 않습니다.",
-                 "Open 'Keys and Endpoint' on your Translator resource in the Azure portal and copy KEY 1 (or 2) and 'Location/Region'. "
-@@ -5439,7 +5455,7 @@ public final class SettingsActivity extends Activity {
-                         + "and isn't included in exported settings files."));
-         info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-         box.addView(info);
--        EditText input = secretField(dc, ms ? L.t("키", "Key") : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx");
-+        EditText input = secretField(dc, ms || google ? L.t("키", "Key") : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx");
-         input.setText(TranslateKey.get(this, engine));
-         input.setSelection(input.getText().length());
-         box.addView(input);
-@@ -5495,7 +5511,7 @@ public final class SettingsActivity extends Activity {
-                 turnedOn = true;
-             }
-             dialog.dismiss();
--            verifyTranslateKey(tr, turnedOn);
-+            verifyTranslateKey(tr, engine, turnedOn);
-         }));
-         dialog.show();
-     }
-@@ -5513,11 +5529,13 @@ public final class SettingsActivity extends Activity {
-     }
- 
-     /** 저장한 키가 맞는지 엔진에 물어 알린다 (네트워크는 백그라운드에서). */
--    private void verifyTranslateKey(Translator tr, boolean turnedOn) {
-+    private void verifyTranslateKey(Translator tr, String engine, boolean turnedOn) {
-         String on = turnedOn ? L.t(" 도구 막대에 번역 버튼을 켰습니다.", " The translate button is now on the toolbar.") : "";
-         runTranslateCheck(tr, usage -> AppTheme.dialogBuilder(this)
-                         .setTitle(L.t("키를 저장했습니다", "Key saved"))
--                        .setMessage(usageText(usage) + on)
-+                        .setMessage((TranslateEngines.GOOGLE.equals(engine)
-+                                ? L.t("키가 맞습니다. 사용량은 Google Cloud 콘솔에서 볼 수 있습니다.", "The key works. You can see usage in the Google Cloud console.")
-+                                : usageText(usage)) + on)
-                         .setPositiveButton(L.t("확인", "OK"), null)
-                         .show(),
-                 f -> AppTheme.dialogBuilder(this)
 diff --git a/app/src/main/java/com/alternative_studios/newswipe/translate/TranslateEngines.java b/app/src/main/java/com/alternative_studios/newswipe/translate/TranslateEngines.java
-index 4ff3c82..ece5b51 100644
+index 4ff3c82..db1df84 100644
 --- a/app/src/main/java/com/alternative_studios/newswipe/translate/TranslateEngines.java
 +++ b/app/src/main/java/com/alternative_studios/newswipe/translate/TranslateEngines.java
 @@ -15,12 +15,15 @@ public final class TranslateEngines {
      /** DeepL API. 무료 Developer 요금제는 100만 자를 한 번만 준다. */
      public static final String DEEPL = "deepl";
  
-+    /** Google Cloud Translation API. 사용자의 API 키와 결제 계정이 필요하다. */
++    /** Google 번역 (키 없이 쓰는 비공식 주소). 키와 가입이 필요 없지만 Google이 막거나 바꿀 수 있다. */
 +    public static final String GOOGLE = "google";
 +
      /** 목록에 보이는 차례 (기본 엔진이 먼저). */
@@ -455,17 +393,29 @@ index 4ff3c82..ece5b51 100644
  
      public static String name(String engine) {
 -        return DEEPL.equals(engine) ? "DeepL" : "Microsoft Translator";
-+        return DEEPL.equals(engine) ? "DeepL" : GOOGLE.equals(engine) ? L.t("Google 번역", "Google Translate") : "Microsoft Translator";
++        return DEEPL.equals(engine) ? "DeepL" : GOOGLE.equals(engine) ? L.t("Google 번역 (키 없음)", "Google Translate (no key)") : "Microsoft Translator";
      }
  
      /** 저장된 값이 모르는 엔진이면 기본 엔진. */
-@@ -58,6 +61,10 @@ public final class TranslateEngines {
+@@ -35,6 +38,11 @@ public final class TranslateEngines {
+                 : "https://techtree.tistory.com/283";
+     }
+ 
++    /** API 키를 넣어야 하는 엔진인지 (Google 번역은 키가 없다). */
++    public static boolean needsKey(String engine) {
++        return !GOOGLE.equals(engine);
++    }
++
+     /** 지역(Azure 리소스의 위치)을 쓰는 엔진인지. */
+     public static boolean usesRegion(String engine) {
+         return MICROSOFT.equals(engine);
+@@ -58,6 +66,10 @@ public final class TranslateEngines {
  
      /** 무료로 쓸 수 있는 양의 안내. */
      public static String freeNote(String engine) {
 +        if (GOOGLE.equals(engine)) {
-+            return L.t("Google Cloud Translation API는 결제 계정이 필요합니다. 매달 50만 자까지는 무료이고, 넘으면 100만 자당 $20가 청구됩니다. 치는 중 미리 번역한 글자도 계산됩니다.",
-+                    "Google Cloud Translation API needs a billing account. The first 500,000 characters a month are free, then $20 per million. Live preview while typing counts too.");
++            return L.t("API 키나 가입 없이 Google 번역을 씁니다. Google이 공식으로 허용한 주소가 아니라서 언제든 막히거나 바뀔 수 있고, 자주 쓰면 잠시 막힐 수 있습니다.",
++                    "Uses Google Translate without an API key or sign-up. It isn't an address Google officially supports, so it can be blocked or changed at any time, and frequent use may be limited for a while.");
 +        }
          if (DEEPL.equals(engine)) {
              return L.t("DeepL API의 무료 요금제(Developer)는 100만 자를 한 번만 주고 다시 채우지 않습니다. 다 쓰면 유료 요금제가 필요합니다.",

@@ -1,6 +1,6 @@
 name: Build with translate patch
 
-# 원본(TechTree-Alt/NewSwipe)의 소스를 그대로 가져와 translate.patch(번역 버튼)를 얹어 빌드한다.
+# 원본(TechTree-Alt/NewSwipe)의 소스를 그대로 가져와 translate.patch(Google 번역 엔진)를 얹어 빌드한다.
 # 이 저장소의 코드는 건드리지 않는다: 이 저장소에는 translate.patch와 이 파일만 있으면 된다.
 # 원본이 업데이트되면 'Run workflow'를 누르거나 매주 월요일 자동 실행으로 새 APK를 만든다.
 on:
@@ -38,7 +38,7 @@ jobs:
           path: src
           fetch-depth: 0
 
-      - name: Apply translate patch
+      - name: Apply Google translate patch
         working-directory: src
         run: |
           echo "원본 커밋: $(git rev-parse --short HEAD)"
@@ -77,14 +77,14 @@ jobs:
           NEWSWIPE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon assembleRelease
+          ./gradlew --no-daemon assembleOnlineRelease
 
       - name: Collect APK
         working-directory: src
         run: |
           mkdir -p ../out
           sha=$(git rev-parse --short HEAD)
-          cp app/build/outputs/apk/release/app-release.apk "../out/NewSwipe-translate-$sha.apk"
+          cp app/build/outputs/apk/online/release/app-online-release.apk "../out/NewSwipe-translate-$sha.apk"
           ls -la ../out
 
       - uses: actions/upload-artifact@v7

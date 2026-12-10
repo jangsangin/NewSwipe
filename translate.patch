@@ -266,7 +266,7 @@ index 57719d5..778ea7a 100644
 +    }
 +
 +    /** 치다가 이만큼 쉬면 미리 번역한다. */
-+    private static final long TRANSLATE_PREFETCH_MS = 500;
++    private static final long TRANSLATE_PREFETCH_MS = 400;
 +    /** 지금 번역해 달라고 맡긴 가장 새 글 (원문+언어). 줄 서 있던 지난 글의 요청은 이것과 달라 보내지 않는다. */
 +    private volatile String translateWant = "";
 +    /** 원문 아래에 보이는 실시간 번역 미리보기 (없으면 null). 엔터를 누르면 이 번역이 입력란에 들어간다. */

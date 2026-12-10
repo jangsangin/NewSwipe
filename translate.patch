@@ -138,7 +138,7 @@ index d659267..bc02712 100644
              String key = DeepLRequests.clean(apiKey);
              return DeepLRequests.isValidKey(key) ? new DeepL(key) : null;
 diff --git a/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java b/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
-index 57719d5..6b5d359 100644
+index 57719d5..541fab7 100644
 --- a/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
 +++ b/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
 @@ -4083,6 +4083,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
@@ -346,6 +346,53 @@ index 57719d5..6b5d359 100644
          }
          translateNote.setVisibility(note ? View.VISIBLE : View.GONE);
          translateNote.setClickable(noKey);
+@@ -7279,6 +7423,10 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+     private void updateTranslateChips() {
+         if (translateChips == null) return;
+         String clip = translator != null ? clipboardText() : null;
++        // 이미 칩으로 넣은 복사와 오래된 복사는 칩으로 권하지 않는다 (클립보드 창에서는 계속 꺼낼 수 있다).
++        long copiedAt = clip != null ? clipboardTime() : 0;
++        if (copiedAt > 0 && (copiedAt == translateClipUsedAt
++                || System.currentTimeMillis() - copiedAt > TRANSLATE_CLIP_CHIP_MS)) clip = null;
+         translateClipText = clip;
+         if (clip != null) {
+             String preview = clip.replaceAll("\\s+", " ").trim();
+@@ -7290,6 +7438,22 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+         applyTranslateStrip();   // 안내가 떠 있으면 칩은 그동안 감춘다
+     }
+ 
++    /** 복사한 지 이만큼 지나면 번역 줄의 복사한 글 칩을 보이지 않는다. */
++    private static final long TRANSLATE_CLIP_CHIP_MS = 60_000;
++    /** 칩으로 이미 넣은 복사의 시각 (같은 글도 새로 복사하면 다시 보인다). */
++    private long translateClipUsedAt;
++
++    /** 클립보드의 지금 글을 복사한 시각 (모르면 0). */
++    private long clipboardTime() {
++        if (clipboard == null) return 0;
++        try {
++            ClipDescription desc = clipboard.getPrimaryClipDescription();
++            return desc == null ? 0 : desc.getTimestamp();
++        } catch (RuntimeException e) {
++            return 0;
++        }
++    }
++
+     /** 클립보드의 가장 최근 글. 없거나, 이미지이거나, 민감한 정보로 표시된 복사(비밀번호 등)면 null. 아주 긴 글은 앞부분만. */
+     private String clipboardText() {
+         if (clipboard == null) return null;
+@@ -7392,7 +7556,11 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+         if (theme.metro) translateClipChip.setPressedInk(theme.onAccent);
+         translateClipChip.setOnClickListener(v -> {
+             feedback.onToolbar();
+-            translateFrom(translateClipText, false);
++            String text = translateClipText;
++            translateClipUsedAt = clipboardTime();   // 한 번 넣었으면 칩을 치운다
++            translateClipText = null;
++            applyTranslateStrip();
++            translateFrom(text, false);
+         });
+         translateSelChip = new EditChip(this, Icons.TRANSLATE, L.t("선택 내용 번역", "Translate selection"),
+                 theme.text, theme.key, theme.keyPressed);
 diff --git a/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java b/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java
 index cc8e18b..ccf28b0 100644
 --- a/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java

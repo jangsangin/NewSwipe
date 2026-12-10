@@ -138,10 +138,26 @@ index d6592672..bc027120 100644
              String key = DeepLRequests.clean(apiKey);
              return DeepLRequests.isValidKey(key) ? new DeepL(key) : null;
 diff --git a/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java b/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
-index 57719d56..f8994db0 100644
+index 57719d56..8b15e394 100644
 --- a/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
 +++ b/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
-@@ -7019,6 +7019,8 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -6950,6 +6950,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+      */
+     private void setTranslateFocus(boolean on) {
+         if (panel != PANEL_TRANSLATE || translateFocus == on) return;
++        if (!on) keepLiveTranslation();   // 입력란을 눌러 직접 고친다: 미리 번역 글은 그대로 둔다
+         if (!composer.isEmpty() || hadComposing) commitComposing();   // 지금 자리에 확정
+         composer.reset();
+         hadComposing = false;
+@@ -7008,6 +7009,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+ 
+     /** 번역 줄을 닫는다 (다른 창으로 가거나 키보드가 내려갈 때): 원문은 버리고, 아직 오지 않은 번역은 기다리지 않는다. */
+     private void closeTranslate() {
++        removeLiveTranslation();   // 확정하지 않은 미리 번역 글은 지운다
+         // 입력란에 입력하던 중이면 그 조합 글자를 먼저 입력란에 확정한다 (원문 조합은 아래에서 버린다).
+         if (!translateFocus && (hadComposing || !composer.isEmpty())) commitComposing();
+         translateFocus = true;
+@@ -7019,6 +7021,8 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
  
      /** 원문과 진행 중인 요청을 버린다 (입력란의 글자는 건드리지 않는다). */
      private void resetTranslateBuffer() {
@@ -150,7 +166,7 @@ index 57719d56..f8994db0 100644
          composer.reset();
          search.setLength(0);
          searchComposing = "";
-@@ -7039,6 +7041,57 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7039,6 +7043,116 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          translateSession.cancel();
          translateLatest = 0;
          setTranslating(false);
@@ -158,9 +174,13 @@ index 57719d56..f8994db0 100644
 +        main.removeCallbacks(translatePrefetch);
 +        if (TranslateEngines.GOOGLE.equals(translateEngine) && translator != null && !src.strip().isEmpty()) {
 +            main.postDelayed(translatePrefetch, TRANSLATE_PREFETCH_MS);
-+        } else if (translatePreview != null) {
-+            translatePreview = null;   // 원문이 비었거나 미리 번역을 쓰지 않는다
-+            applyTranslateStrip();
++        } else {
++            // 원문이 비었거나 미리 번역을 쓰지 않는다
++            removeLiveTranslation();
++            if (translatePreview != null) {
++                translatePreview = null;
++                applyTranslateStrip();
++            }
 +        }
 +    }
 +
@@ -169,8 +189,63 @@ index 57719d56..f8994db0 100644
 +        if (panel != PANEL_TRANSLATE) return;
 +        TranslateSession.Request now = translateSession.peek(search + searchComposing);
 +        if (now == null || !now.text.equals(r.text) || !now.target.equals(r.target)) return;
-+        translatePreview = text.replaceAll("\\s+", " ").trim();
++        InputConnection ic = getCurrentInputConnection();
++        boolean selecting = selStart >= 0 && selEnd >= 0 && selStart != selEnd;
++        if (translateFocus && ic != null && !selecting) {
++            // Gboard처럼 입력란에 조합 중인 글(밑줄)로 바로 넣는다. 엔터를 누르면 확정된다.
++            translatePreview = null;
++            showLiveTranslation(ic, text);
++        } else {
++            // 입력란에 넣을 수 없으면 (선택한 글이 있다 등) 원문 아래에 보여 준다.
++            translatePreview = text.replaceAll("\\s+", " ").trim();
++        }
 +        applyTranslateStrip();
++    }
++
++    /** 지금 입력란에 미리 번역해 넣어 둔 글 (없으면 null). */
++    private String translateLive;
++
++    /** 미리 번역한 글을 입력란에 조합 중인 글로 넣는다. 앞서 넣어 둔 글이 커서 앞에 그대로 있으면 그것을 바꾼다. */
++    private void showLiveTranslation(InputConnection ic, String text) {
++        if (text.isEmpty() || text.equals(translateLive)) return;
++        markBarEdit();   // 키보드가 입력란을 바꾼 것이니 사용자가 커서를 옮긴 것으로 보지 않는다
++        ic.beginBatchEdit();
++        deleteLiveTranslation(ic);
++        ic.setComposingText(text, 1);
++        ic.endBatchEdit();
++        mirror.forget();
++        translateLive = text;
++    }
++
++    /** 입력란에 넣어 둔 미리 번역 글을 지운다 (커서 앞에 그대로 있을 때만). */
++    private void deleteLiveTranslation(InputConnection ic) {
++        String live = translateLive;
++        translateLive = null;
++        if (live == null) return;
++        CharSequence before = ic.getTextBeforeCursor(live.length(), 0);
++        if (before != null && live.contentEquals(before)) ic.deleteSurroundingText(live.length(), 0);
++    }
++
++    /** 미리 번역 글을 지운다 (원문을 비웠거나 번역 줄을 닫았다). */
++    private void removeLiveTranslation() {
++        if (translateLive == null) return;
++        InputConnection ic = getCurrentInputConnection();
++        if (ic == null) {
++            translateLive = null;
++            return;
++        }
++        markBarEdit();
++        deleteLiveTranslation(ic);
++        mirror.forget();
++    }
++
++    /** 미리 번역 글을 그대로 확정해 둔다 (사용자가 입력란을 눌러 직접 고치기 시작했다). */
++    private void keepLiveTranslation() {
++        if (translateLive == null) return;
++        translateLive = null;
++        InputConnection ic = getCurrentInputConnection();
++        if (ic != null) ic.finishComposingText();
++        mirror.forget();
 +    }
 +
 +    /** 치다가 이만큼 쉬면 미리 번역한다. */
@@ -208,7 +283,15 @@ index 57719d56..f8994db0 100644
      }
  
      /** 번역 엔진에 요청을 맡긴다. 그사이 글이 바뀌었으면 보내지 않는다. */
-@@ -7248,10 +7301,12 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7078,6 +7192,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+         if (ic == null) return;
+         // 번역을 기다리는 동안 입력란에서 한글을 조합하기 시작했으면 그 글자를 먼저 확정한다 (번역문이 조합 글자를 덮지 않게).
+         if (!translateFocus && (hadComposing || !composer.isEmpty())) commitComposing();
++        deleteLiveTranslation(ic);   // 미리 넣어 둔 글은 지우고 최종 번역문으로 바꾼다
+         String output = TranslateSession.output(src, translated);
+         CharSequence replaced = ic.getSelectedText(0);
+         ic.commitText(output, 1);
+@@ -7248,10 +7363,12 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          if (translateChips == null) return;
          boolean noKey = translator == null;
          String message = noKey ? noKeyText() : translateBusy ? L.t("번역 중…", "Translating…") : translateNoticeText;

@@ -138,7 +138,7 @@ index d6592672..bc027120 100644
              String key = DeepLRequests.clean(apiKey);
              return DeepLRequests.isValidKey(key) ? new DeepL(key) : null;
 diff --git a/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java b/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
-index 25bc30f0..3f79c44a 100644
+index 25bc30f0..d6f548b1 100644
 --- a/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
 +++ b/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
 @@ -4079,6 +4079,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
@@ -157,57 +157,168 @@ index 25bc30f0..3f79c44a 100644
          if (!composer.isEmpty() || hadComposing) commitComposing();   // 지금 자리에 확정
          composer.reset();
          hadComposing = false;
-@@ -6978,7 +6980,48 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -6978,9 +6980,160 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
              notice(L.t("여기서는 번역할 수 없습니다", "Can't translate here"));
              return;
          }
--        showPanel(PANEL_TRANSLATE);
-+        showPanel(PANEL_TRANSLATE);   // 입력란에서 조합 중이던 글자는 여기서 확정된다
-+        if (prefs.translateButtonField()) translateWholeField();
-+    }
++        if (prefs.translateButtonField()) {   // 번역 줄을 열지 않고 입력란의 글을 바로 번역해 바꾼다
++            translateFieldDirect();
++            return;
++        }
+         showPanel(PANEL_TRANSLATE);
+     }
+ 
++    /** 입력란 번역: 지금 보내 둔 요청 번호 (새로 누르거나 입력란이 바뀌면 지난 결과는 버린다). */
++    private int fieldTranslateSeq;
++    /** 입력란 번역: 번역 중인지 (두 번 눌러 겹쳐 보내지 않는다). */
++    private boolean fieldTranslating;
++    /** 입력란 번역: 방금 바꿔 넣은 {번역문, 원래 글}. 입력란이 아직 그 번역문이면 버튼을 다시 눌러 원래 글로 돌린다. */
++    private String[] fieldTranslateUndo;
++    /** 입력란 번역: 엔진·키별로 만든 번역 엔진 (키를 바꾸면 다시 만든다). */
++    private Translator fieldTranslator;
++    private String fieldTranslatorKey;
++    /** 입력란 번역: 같은 글·같은 언어를 다시 번역하면 기억해 둔 결과를 바로 쓴다. */
++    private final android.util.LruCache<String, String> fieldTranslateCache = new android.util.LruCache<>(32);
 +
-+    /** 입력란 글을 읽을 때의 길이 상한 (번역 한도보다 넉넉하게: 넘으면 translateEnter가 너무 길다고 알린다). */
++    /** 입력란 글을 읽을 때의 길이 상한 (번역 한도보다 넉넉하게). */
 +    private static final int FIELD_TRANSLATE_READ_MAX = 20_000;
 +
 +    /**
-+     * '입력란에 쓴 글 번역' 방식의 번역 버튼: 입력란에 쓴 글을 통째로 (선택한 글이 있으면 그 글만) 번역해 그 자리를 바꾼다.
-+     * 번역문은 선택 영역을 바꿔 들어가므로 되돌리기 칩으로 원래 글을 돌려받을 수 있다. 입력란이 비었으면 번역 줄만 열어 둔다.
++     * '입력란에 쓴 글 번역' 방식의 번역 버튼: 번역 줄을 열지 않고, 입력란에 쓴 글을 통째로 (선택한 글이 있으면 그 글만)
++     * 번역해 그 자리를 바꾼다. 바꾼 직후 다시 누르면 원래 글로 돌린다. 오류는 키보드 알림으로 띄운다.
 +     */
-+    private void translateWholeField() {
-+        if (panel != PANEL_TRANSLATE) return;
++    private void translateFieldDirect() {
 +        InputConnection ic = getCurrentInputConnection();
 +        if (ic == null) return;
++        if (!composer.isEmpty() || hadComposing) commitComposing();   // 조합 중인 글자도 번역에 넣는다
++        Online online = Edition.online(prefs);
++        if (online == null) return;
++        // 읽을 글과 그 자리 (선택한 글 > 입력란 전체).
++        int start, end;
++        String text;
 +        CharSequence sel = ic.getSelectedText(0);
-+        if (sel != null && sel.length() > 0) {
-+            translateFrom(sel.toString(), true);
++        if (sel != null && sel.length() > 0 && selStart >= 0 && selEnd >= 0) {
++            text = sel.toString();
++            start = Math.min(selStart, selEnd);
++            end = Math.max(selStart, selEnd);
++        } else {
++            android.view.inputmethod.ExtractedTextRequest req = new android.view.inputmethod.ExtractedTextRequest();
++            req.hintMaxChars = FIELD_TRANSLATE_READ_MAX;
++            android.view.inputmethod.ExtractedText et = ic.getExtractedText(req, 0);
++            if (et != null && et.text != null && et.text.length() < FIELD_TRANSLATE_READ_MAX) {
++                text = et.text.toString();
++                start = et.startOffset;
++                end = start + text.length();
++            } else {
++                // 전체 글을 주지 않는 입력란: 커서 앞뒤 글을 이어 붙인다.
++                CharSequence before = ic.getTextBeforeCursor(FIELD_TRANSLATE_READ_MAX, 0);
++                CharSequence after = ic.getTextAfterCursor(FIELD_TRANSLATE_READ_MAX, 0);
++                if (before == null || after == null || selStart < 0) return;
++                text = before.toString() + after;
++                start = selStart - before.length();
++                end = selStart + after.length();
++            }
++        }
++        if (start < 0) return;
++        // 방금 번역해 넣은 그대로면 다시 눌러 원래 글로 돌린다.
++        String[] undo = fieldTranslateUndo;
++        if (undo != null && undo[0].equals(text)) {
++            fieldTranslateUndo = null;
++            replaceFieldRange(ic, start, end, undo[1]);
 +            return;
 +        }
-+        int start, end;
-+        String all;
++        if (text.strip().isEmpty()) {
++            notice(L.t("번역할 글을 먼저 입력란에 써 주세요", "Write something in the text field first"));
++            return;
++        }
++        if (text.codePointCount(0, text.length()) > TranslateSession.MAX_CHARS) {
++            notice(L.t("글이 너무 길어 번역하지 않습니다 (" + TranslateSession.MAX_CHARS + "자까지)",
++                    "Too long to translate (up to " + TranslateSession.MAX_CHARS + " characters)"));
++            return;
++        }
++        String engine = prefs.translateEngine();
++        String key = TranslateKey.get(this, engine);
++        String region = TranslateKey.region(this);
++        String id = engine + '\u0000' + key + '\u0000' + region;
++        if (fieldTranslator == null || !id.equals(fieldTranslatorKey)) {
++            fieldTranslator = online.translator(this, engine, key, region);
++            fieldTranslatorKey = id;
++            fieldTranslateCache.evictAll();
++        }
++        final Translator t = fieldTranslator;
++        if (t == null) {
++            notice(L.t("번역 설정에서 API 키를 넣어 주세요", "Add an API key in Translation settings"));
++            return;
++        }
++        final String target = prefs.translateTarget();
++        final String source = text;
++        final int from = start, to = end;
++        final String cacheKey = target + '\u0000' + source;
++        String hit = fieldTranslateCache.get(cacheKey);
++        if (hit != null) {
++            applyFieldTranslation(source, hit, from, to);
++            return;
++        }
++        if (fieldTranslating || translateIo.isShutdown()) return;
++        fieldTranslating = true;
++        final int seq = ++fieldTranslateSeq;
++        try {
++            translateIo.execute(() -> {
++                try {
++                    Translator.Result res = t.translate(source.strip(), null, target);   // 원문 언어는 엔진이 감지한다
++                    main.post(() -> {
++                        fieldTranslating = false;
++                        fieldTranslateCache.put(cacheKey, res.text);
++                        if (seq == fieldTranslateSeq) applyFieldTranslation(source, res.text, from, to);
++                    });
++                } catch (Translator.Failure f) {
++                    main.post(() -> {
++                        fieldTranslating = false;
++                        if (seq == fieldTranslateSeq) notice(f.getMessage());
++                    });
++                }
++            });
++        } catch (java.util.concurrent.RejectedExecutionException e) {
++            fieldTranslating = false;   // 서비스가 끝나는 중
++        }
++    }
++
++    /** 번역이 왔다: 그사이 입력란의 그 자리가 바뀌지 않았으면 번역문으로 바꾼다. */
++    private void applyFieldTranslation(String source, String translated, int start, int end) {
++        InputConnection ic = getCurrentInputConnection();
++        if (ic == null || translated == null || translated.isEmpty()) return;
++        // 기다리는 동안 글을 더 썼으면 바꾸지 않는다 (새로 쓴 글을 덮지 않게).
 +        android.view.inputmethod.ExtractedTextRequest req = new android.view.inputmethod.ExtractedTextRequest();
 +        req.hintMaxChars = FIELD_TRANSLATE_READ_MAX;
 +        android.view.inputmethod.ExtractedText et = ic.getExtractedText(req, 0);
-+        if (et != null && et.text != null && et.text.length() < FIELD_TRANSLATE_READ_MAX) {
-+            all = et.text.toString();
-+            start = et.startOffset;
-+            end = start + all.length();
-+        } else {
-+            // 전체 글을 주지 않는 입력란: 커서 앞뒤 글을 이어 붙인다.
-+            CharSequence before = ic.getTextBeforeCursor(FIELD_TRANSLATE_READ_MAX, 0);
-+            CharSequence after = ic.getTextAfterCursor(FIELD_TRANSLATE_READ_MAX, 0);
-+            if (before == null || after == null || selStart < 0) return;
-+            all = before.toString() + after;
-+            start = selStart - before.length();
-+            end = selStart + after.length();
++        if (et != null && et.text != null && et.startOffset == 0 && end <= et.text.length()
++                && !source.contentEquals(et.text.subSequence(start, end))) {
++            notice(L.t("번역하는 동안 글이 바뀌어 넣지 않았습니다. 다시 눌러 주세요", "The text changed while translating. Tap again"));
++            return;
 +        }
-+        if (all.strip().isEmpty() || start < 0) return;   // 쓴 글이 없다: 번역 줄에서 원문을 입력한다
-+        markBarEdit();   // 키보드가 선택을 바꾼 것이니 사용자가 커서를 옮긴 것으로 보지 않는다
-+        ic.setSelection(start, end);   // 번역문이 이 자리를 바꾼다 (insertTranslation의 commitText)
-+        translateFrom(all, true);
-     }
- 
++        // 원문 앞뒤의 공백·줄바꿈은 그대로 둔다.
++        int lead = 0;
++        while (lead < source.length() && Character.isWhitespace(source.charAt(lead))) lead++;
++        String output = source.substring(0, lead) + TranslateSession.output(source.substring(lead), translated);
++        replaceFieldRange(ic, start, end, output);
++        fieldTranslateUndo = new String[]{output, source};
++    }
++
++    /** 입력란의 [start, end)를 글로 바꾸고 커서를 그 뒤에 둔다. */
++    private void replaceFieldRange(InputConnection ic, int start, int end, String text) {
++        markBarEdit();
++        ic.beginBatchEdit();
++        ic.finishComposingText();
++        ic.setSelection(start, end);
++        ic.commitText(text, 1);
++        ic.endBatchEdit();
++        mirror.forget();
++    }
++
      /** 번역을 쓸 수 있는 입력란인지: 글자 입력란이고 비밀번호 칸이 아니다 (비밀번호를 밖으로 보내지 않는다). */
-@@ -7004,6 +7047,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+     private boolean translateAllowed() {
+         EditorInfo ei = getCurrentInputEditorInfo();
+@@ -7004,6 +7157,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
  
      /** 번역 줄을 닫는다 (다른 창으로 가거나 키보드가 내려갈 때): 원문은 버리고, 아직 오지 않은 번역은 기다리지 않는다. */
      private void closeTranslate() {
@@ -215,7 +326,7 @@ index 25bc30f0..3f79c44a 100644
          // 입력란에 입력하던 중이면 그 조합 글자를 먼저 입력란에 확정한다 (원문 조합은 아래에서 버린다).
          if (!translateFocus && (hadComposing || !composer.isEmpty())) commitComposing();
          translateFocus = true;
-@@ -7015,6 +7059,9 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7015,6 +7169,9 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
  
      /** 원문과 진행 중인 요청을 버린다 (입력란의 글자는 건드리지 않는다). */
      private void resetTranslateBuffer() {
@@ -225,7 +336,7 @@ index 25bc30f0..3f79c44a 100644
          composer.reset();
          search.setLength(0);
          searchComposing = "";
-@@ -7035,6 +7082,123 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7035,6 +7192,123 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          translateSession.cancel();
          translateLatest = 0;
          setTranslating(false);
@@ -349,7 +460,7 @@ index 25bc30f0..3f79c44a 100644
      }
  
      /** 번역 엔진에 요청을 맡긴다. 그사이 글이 바뀌었으면 보내지 않는다. */
-@@ -7074,6 +7238,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7074,6 +7348,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          if (ic == null) return;
          // 번역을 기다리는 동안 입력란에서 한글을 조합하기 시작했으면 그 글자를 먼저 확정한다 (번역문이 조합 글자를 덮지 않게).
          if (!translateFocus && (hadComposing || !composer.isEmpty())) commitComposing();
@@ -357,7 +468,7 @@ index 25bc30f0..3f79c44a 100644
          String output = TranslateSession.output(src, translated);
          CharSequence replaced = ic.getSelectedText(0);
          ic.commitText(output, 1);
-@@ -7119,6 +7284,24 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7119,6 +7394,24 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          applyTranslateStrip();
      }
  
@@ -382,7 +493,7 @@ index 25bc30f0..3f79c44a 100644
      private void onTranslateFailed(TranslateSession.Request r, Translator.Failure f) {
          if (panel != PANEL_TRANSLATE || !translateSession.isCurrent(r)) return;
          setTranslating(false);
-@@ -7244,10 +7427,12 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7244,10 +7537,12 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          if (translateChips == null) return;
          boolean noKey = translator == null;
          String message = noKey ? noKeyText() : translateBusy ? L.t("번역 중…", "Translating…") : translateNoticeText;
@@ -396,7 +507,7 @@ index 25bc30f0..3f79c44a 100644
          }
          translateNote.setVisibility(note ? View.VISIBLE : View.GONE);
          translateNote.setClickable(noKey);
-@@ -7275,6 +7460,10 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7275,6 +7570,10 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
      private void updateTranslateChips() {
          if (translateChips == null) return;
          String clip = translator != null ? clipboardText() : null;
@@ -407,7 +518,7 @@ index 25bc30f0..3f79c44a 100644
          translateClipText = clip;
          if (clip != null) {
              String preview = clip.replaceAll("\\s+", " ").trim();
-@@ -7286,6 +7475,22 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7286,6 +7585,22 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          applyTranslateStrip();   // 안내가 떠 있으면 칩은 그동안 감춘다
      }
  
@@ -430,7 +541,7 @@ index 25bc30f0..3f79c44a 100644
      /** 클립보드의 가장 최근 글. 없거나, 이미지이거나, 민감한 정보로 표시된 복사(비밀번호 등)면 null. 아주 긴 글은 앞부분만. */
      private String clipboardText() {
          if (clipboard == null) return null;
-@@ -7388,7 +7593,11 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7388,7 +7703,11 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          if (theme.metro) translateClipChip.setPressedInk(theme.onAccent);
          translateClipChip.setOnClickListener(v -> {
              feedback.onToolbar();
@@ -475,7 +586,7 @@ index 30f1f05f..5c3a0a84 100644
      public int swipePickMode() {
          if (sp.contains(SWIPE_PICK_MODE)) return clamp(sp.getInt(SWIPE_PICK_MODE, PICK_NONE), PICK_NONE, PICK_SPACE);
 diff --git a/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java b/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java
-index 8b747f18..677d7f2b 100644
+index 8b747f18..f645dd73 100644
 --- a/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java
 +++ b/app/src/main/java/com/alternative_studios/newswipe/SettingsActivity.java
 @@ -5283,11 +5283,13 @@ public final class SettingsActivity extends Activity {
@@ -509,9 +620,9 @@ index 8b747f18..677d7f2b 100644
 +                            recreateQuietly(false);
 +                        })).view);
 +        t.addView(note(L.t("'번역 줄에 원문 입력': 번역 버튼을 먼저 누르고 번역 줄에 원문을 쓴 뒤 엔터를 누르면 번역문이 입력란에 들어갑니다. "
-+                        + "'입력란에 쓴 글 번역': 입력란에 글을 다 쓴 뒤 번역 버튼을 누르면 입력란의 글(선택한 글이 있으면 그 글)을 번역문으로 바꿉니다. 되돌리기 칩으로 원래 글로 돌릴 수 있고, 입력란이 비어 있으면 번역 줄만 열립니다.",
++                        + "'입력란에 쓴 글 번역': 입력란에 글을 다 쓴 뒤 번역 버튼을 누르면 번역 줄을 열지 않고 입력란의 글(선택한 글이 있으면 그 글)을 바로 번역문으로 바꿉니다. 바뀐 직후 번역 버튼을 한 번 더 누르면 원래 글로 돌아갑니다.",
 +                "'Type the source in the translation bar': tap the translate button first, type the source in the translation bar and press Enter to put the translation in the text field. "
-+                        + "'Translate what's in the text field': write in the text field first, then tap the translate button to replace the field's text (or the selected text) with its translation. The undo chip brings the original back, and if the field is empty only the translation bar opens.")));
++                        + "'Translate what's in the text field': write in the text field first, then tap the translate button to replace the field's text (or the selected text) with its translation right away, without opening the translation bar. Tap the button again right after to bring the original back.")));
          t = section(L.t("선택한 글 번역", "Translating selected text"));
          t.addView(toggle(L.t("선택하면 번역 버튼 보이기", "Show translate button on selection"),
                  L.t("글자를 선택하면 도구 막대에 '선택한 내용 번역' 버튼이 뜹니다. 누르면 번역 줄이 열리고 선택한 글을 바로 번역합니다. '선택하면 편집 버튼 보이기'가 켜져 있으면 편집 버튼 옆에 '번역' 버튼으로 뜹니다.",

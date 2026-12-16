@@ -138,10 +138,18 @@ index d6592672..bc027120 100644
              String key = DeepLRequests.clean(apiKey);
              return DeepLRequests.isValidKey(key) ? new DeepL(key) : null;
 diff --git a/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java b/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
-index 25bc30f0..d6f548b1 100644
+index 25bc30f0..3a8c69e0 100644
 --- a/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
 +++ b/app/src/main/java/com/alternative_studios/newswipe/NewSwipeIME.java
-@@ -4079,6 +4079,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -2814,6 +2814,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+     public void onUpdateSelection(int oldSelStart, int oldSelEnd, int newSelStart, int newSelEnd,
+                                   int candidatesStart, int candidatesEnd) {
+         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd);
++        warmFieldTranslator();   // 입력란 번역: 글을 쓰는 동안 인터넷 프로세스와 연결을 미리 깨워 둔다
+         String mirrored = mirror.text();
+         // 이모지 검색 중에도 실제 입력란의 커서 변화는 따라간다
+         boolean moved = mirror.onSelection(newSelStart, newSelEnd);
+@@ -4079,6 +4080,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          }
          if (barInput()) {   // 검색창·번역 원문 칸: 그 안의 글자만 지운다 (비었으면 입력란은 건드리지 않는다)
              if (search.length() > 0) search.setLength(search.offsetByCodePoints(search.length(), -1));
@@ -149,7 +157,7 @@ index 25bc30f0..d6f548b1 100644
              updateBar();
              return;
          }
-@@ -6946,6 +6947,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -6946,6 +6948,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
       */
      private void setTranslateFocus(boolean on) {
          if (panel != PANEL_TRANSLATE || translateFocus == on) return;
@@ -157,7 +165,7 @@ index 25bc30f0..d6f548b1 100644
          if (!composer.isEmpty() || hadComposing) commitComposing();   // 지금 자리에 확정
          composer.reset();
          hadComposing = false;
-@@ -6978,9 +6980,160 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -6978,9 +6981,199 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
              notice(L.t("여기서는 번역할 수 없습니다", "Can't translate here"));
              return;
          }
@@ -236,16 +244,7 @@ index 25bc30f0..d6f548b1 100644
 +                    "Too long to translate (up to " + TranslateSession.MAX_CHARS + " characters)"));
 +            return;
 +        }
-+        String engine = prefs.translateEngine();
-+        String key = TranslateKey.get(this, engine);
-+        String region = TranslateKey.region(this);
-+        String id = engine + '\u0000' + key + '\u0000' + region;
-+        if (fieldTranslator == null || !id.equals(fieldTranslatorKey)) {
-+            fieldTranslator = online.translator(this, engine, key, region);
-+            fieldTranslatorKey = id;
-+            fieldTranslateCache.evictAll();
-+        }
-+        final Translator t = fieldTranslator;
++        final Translator t = fieldTranslator(online);
 +        if (t == null) {
 +            notice(L.t("번역 설정에서 API 키를 넣어 주세요", "Add an API key in Translation settings"));
 +            return;
@@ -261,6 +260,7 @@ index 25bc30f0..d6f548b1 100644
 +        }
 +        if (fieldTranslating || translateIo.isShutdown()) return;
 +        fieldTranslating = true;
++        fieldWarmAt = SystemClock.uptimeMillis();   // 이 요청이 연결을 살려 둔다
 +        final int seq = ++fieldTranslateSeq;
 +        try {
 +            translateIo.execute(() -> {
@@ -282,6 +282,53 @@ index 25bc30f0..d6f548b1 100644
 +            fieldTranslating = false;   // 서비스가 끝나는 중
 +        }
 +    }
++
++    /** 지금 엔진·키로 만든 입력란 번역 엔진 (키가 없으면 null). 키를 바꾸면 새로 만들고 기억해 둔 결과를 버린다. */
++    private Translator fieldTranslator(Online online) {
++        String engine = prefs.translateEngine();
++        String key = TranslateKey.get(this, engine);
++        String region = TranslateKey.region(this);
++        String id = engine + '\u0000' + key + '\u0000' + region;
++        if (fieldTranslator == null || !id.equals(fieldTranslatorKey)) {
++            fieldTranslator = online.translator(this, engine, key, region);
++            fieldTranslatorKey = id;
++            fieldTranslateCache.evictAll();
++        }
++        return fieldTranslator;
++    }
++
++    /**
++     * 인터넷 프로세스는 마지막 요청 뒤 45초(NetLink.IDLE_MS) 동안 쉬면 끝나서, 그 뒤의 첫 번역은 프로세스를 띄우고 서버와 새로
++     * 연결(TLS)하느라 느리다. 그래서 입력란에 글을 쓰는 동안 그보다 짧은 간격으로 가벼운 확인 요청을 보내 깨워 둔다.
++     * 사용자의 글은 보내지 않는다 (Google은 "Hi"를 번역해 보고, DeepL은 사용량만 묻는다). 글자 수를 세는 Microsoft는 하지 않는다.
++     */
++    private void warmFieldTranslator() {
++        long now = SystemClock.uptimeMillis();
++        if (now - fieldWarmAt < FIELD_WARM_MS || panel != PANEL_KEYBOARD || !prefs.translateButtonField()) return;
++        String engine = prefs.translateEngine();
++        if (!TranslateEngines.GOOGLE.equals(engine) && !TranslateEngines.DEEPL.equals(engine)) return;
++        Online online = Edition.online(prefs);
++        if (online == null || !translateAllowed()) return;
++        final Translator t = fieldTranslator(online);
++        if (t == null || translateIo.isShutdown()) return;
++        fieldWarmAt = now;
++        try {
++            translateIo.execute(() -> {
++                try {
++                    t.check();
++                } catch (Translator.Failure ignored) {
++                    // 미리 깨우기는 조용히 넘어간다: 번역 버튼을 누르면 그때 오류를 알린다
++                }
++            });
++        } catch (java.util.concurrent.RejectedExecutionException ignored) {
++            // 서비스가 끝나는 중
++        }
++    }
++
++    /** 마지막으로 인터넷 프로세스를 깨운 (또는 번역을 보낸) 시각. */
++    private long fieldWarmAt = -FIELD_WARM_MS;
++    /** 이만큼 지나면 다시 깨운다 (인터넷 프로세스가 끝나는 45초보다 짧게). */
++    private static final long FIELD_WARM_MS = 35_000;
 +
 +    /** 번역이 왔다: 그사이 입력란의 그 자리가 바뀌지 않았으면 번역문으로 바꾼다. */
 +    private void applyFieldTranslation(String source, String translated, int start, int end) {
@@ -318,7 +365,7 @@ index 25bc30f0..d6f548b1 100644
      /** 번역을 쓸 수 있는 입력란인지: 글자 입력란이고 비밀번호 칸이 아니다 (비밀번호를 밖으로 보내지 않는다). */
      private boolean translateAllowed() {
          EditorInfo ei = getCurrentInputEditorInfo();
-@@ -7004,6 +7157,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7004,6 +7197,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
  
      /** 번역 줄을 닫는다 (다른 창으로 가거나 키보드가 내려갈 때): 원문은 버리고, 아직 오지 않은 번역은 기다리지 않는다. */
      private void closeTranslate() {
@@ -326,7 +373,7 @@ index 25bc30f0..d6f548b1 100644
          // 입력란에 입력하던 중이면 그 조합 글자를 먼저 입력란에 확정한다 (원문 조합은 아래에서 버린다).
          if (!translateFocus && (hadComposing || !composer.isEmpty())) commitComposing();
          translateFocus = true;
-@@ -7015,6 +7169,9 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7015,6 +7209,9 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
  
      /** 원문과 진행 중인 요청을 버린다 (입력란의 글자는 건드리지 않는다). */
      private void resetTranslateBuffer() {
@@ -336,7 +383,7 @@ index 25bc30f0..d6f548b1 100644
          composer.reset();
          search.setLength(0);
          searchComposing = "";
-@@ -7035,6 +7192,123 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7035,6 +7232,123 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          translateSession.cancel();
          translateLatest = 0;
          setTranslating(false);
@@ -460,7 +507,7 @@ index 25bc30f0..d6f548b1 100644
      }
  
      /** 번역 엔진에 요청을 맡긴다. 그사이 글이 바뀌었으면 보내지 않는다. */
-@@ -7074,6 +7348,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7074,6 +7388,7 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          if (ic == null) return;
          // 번역을 기다리는 동안 입력란에서 한글을 조합하기 시작했으면 그 글자를 먼저 확정한다 (번역문이 조합 글자를 덮지 않게).
          if (!translateFocus && (hadComposing || !composer.isEmpty())) commitComposing();
@@ -468,7 +515,7 @@ index 25bc30f0..d6f548b1 100644
          String output = TranslateSession.output(src, translated);
          CharSequence replaced = ic.getSelectedText(0);
          ic.commitText(output, 1);
-@@ -7119,6 +7394,24 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7119,6 +7434,24 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          applyTranslateStrip();
      }
  
@@ -493,7 +540,7 @@ index 25bc30f0..d6f548b1 100644
      private void onTranslateFailed(TranslateSession.Request r, Translator.Failure f) {
          if (panel != PANEL_TRANSLATE || !translateSession.isCurrent(r)) return;
          setTranslating(false);
-@@ -7244,10 +7537,12 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7244,10 +7577,12 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          if (translateChips == null) return;
          boolean noKey = translator == null;
          String message = noKey ? noKeyText() : translateBusy ? L.t("번역 중…", "Translating…") : translateNoticeText;
@@ -507,7 +554,7 @@ index 25bc30f0..d6f548b1 100644
          }
          translateNote.setVisibility(note ? View.VISIBLE : View.GONE);
          translateNote.setClickable(noKey);
-@@ -7275,6 +7570,10 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7275,6 +7610,10 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
      private void updateTranslateChips() {
          if (translateChips == null) return;
          String clip = translator != null ? clipboardText() : null;
@@ -518,7 +565,7 @@ index 25bc30f0..d6f548b1 100644
          translateClipText = clip;
          if (clip != null) {
              String preview = clip.replaceAll("\\s+", " ").trim();
-@@ -7286,6 +7585,22 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7286,6 +7625,22 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          applyTranslateStrip();   // 안내가 떠 있으면 칩은 그동안 감춘다
      }
  
@@ -541,7 +588,7 @@ index 25bc30f0..d6f548b1 100644
      /** 클립보드의 가장 최근 글. 없거나, 이미지이거나, 민감한 정보로 표시된 복사(비밀번호 등)면 null. 아주 긴 글은 앞부분만. */
      private String clipboardText() {
          if (clipboard == null) return null;
-@@ -7388,7 +7703,11 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
+@@ -7388,7 +7743,11 @@ public final class NewSwipeIME extends InputMethodService implements KeyboardVie
          if (theme.metro) translateClipChip.setPressedInk(theme.onAccent);
          translateClipChip.setOnClickListener(v -> {
              feedback.onToolbar();
